@@ -11,7 +11,7 @@ import time
 # Game structure
 ROUNDS = 10
 
-# Cost & demand scale (your scale)
+# Cost & demand scale
 UNIT_COST = 20.0
 FIXED_COST = 3600.0
 BASE_DEMAND = 10_000
@@ -19,54 +19,51 @@ BASE_DEMAND = 10_000
 # Price bounds & defaults
 MIN_PRICE = UNIT_COST
 MAX_PRICE = 120.0
-START_PRICE_SUGGESTED = 60.0
-
-# Softmax share sensitivity
-ALPHA = 0.04
+START_PRICE_SUGGESTED = 0.0  # conceptual starting suggestion (not used directly now)
 
 # Category elasticity
 P_REF = 60.0
-BETA_SERVICE = 0.0       # "service market" – low elasticity
-BETA_PRODUCT = 1.0       # "product market" – high elasticity
-DEMAND_MIN_FACTOR = 0.3  # clamp demand to [0.3*BASE_DEMAND, 1.2*BASE_DEMAND]
+BETA_SERVICE = 0.0
+BETA_PRODUCT = 1.0
+DEMAND_MIN_FACTOR = 0.3
 DEMAND_MAX_FACTOR = 1.2
 
 # Competitor behavior
-UNDERCUT_RATE = 0.02
+UNDERCUT_RATE = 0.05         # Bot A undercuts last player price by 5%
 PRICE_NOISE_RANGE = 0.015
-BOT_B_FIXED_PRICE = 75.0
+BOT_B_FIXED_PRICE = 68.0     # Bot B anchor price
 
 # Hidden pause behavior
 ROUND_TARGET_MIN = 40.0
 ROUND_TARGET_MAX = 80.0
 ROUND_AUTO_MAX = 60.0
 
+# Instructor panel code (not real security, just hidden)
+INSTRUCTOR_CODE = "haas206"  # change if you like
+
 
 # ============================================================
 # HELPER FUNCTIONS
 # ============================================================
 
-def softmax_shares(prices, alpha=ALPHA):
+def softmax_shares(prices, alpha):
     prices = np.array(prices, dtype=float)
     attrs = np.exp(-alpha * prices)
     return attrs / attrs.sum()
 
 
 def compute_total_demand(p_avg, beta):
-    """Compute total category demand as a function of average price and elasticity."""
     if beta <= 0:
         return BASE_DEMAND
 
-    rel_change = (p_avg - P_REF) / P_REF
-    M = BASE_DEMAND * np.exp(-beta * rel_change)
-
-    M_min = DEMAND_MIN_FACTOR * BASE_DEMAND
-    M_max = DEMAND_MAX_FACTOR * BASE_DEMAND
-    return float(np.clip(M, M_min, M_max))
+    rel = (p_avg - P_REF) / P_REF
+    M = BASE_DEMAND * np.exp(-beta * rel)
+    return float(np.clip(M,
+                         DEMAND_MIN_FACTOR * BASE_DEMAND,
+                         DEMAND_MAX_FACTOR * BASE_DEMAND))
 
 
 def bot_prices(last_player_price):
-    """Compute competitor prices based on the player's last price."""
     # Firm 1 (undercutter)
     base_A = max(last_player_price, UNIT_COST + 0.5)
     noise_A = 1 + np.random.uniform(-PRICE_NOISE_RANGE, PRICE_NOISE_RANGE)
@@ -76,20 +73,18 @@ def bot_prices(last_player_price):
     noise_B = 1 + np.random.uniform(-PRICE_NOISE_RANGE, PRICE_NOISE_RANGE)
     p_B = BOT_B_FIXED_PRICE * noise_B
 
-    p_A = float(np.clip(p_A, MIN_PRICE, MAX_PRICE))
-    p_B = float(np.clip(p_B, MIN_PRICE, MAX_PRICE))
+    return (
+        float(np.clip(p_A, MIN_PRICE, MAX_PRICE)),
+        float(np.clip(p_B, MIN_PRICE, MAX_PRICE)),
+    )
 
-    return p_A, p_B
 
-
-def simulate_round(player_price, last_player_price, beta):
-    """Run one round: player price + competitor rules -> prices, demand, profits."""
+def simulate_round(player_price, last_player_price, beta, alpha):
     pA, pB = bot_prices(last_player_price)
-
     p_avg = (player_price + pA + pB) / 3
     total_demand = compute_total_demand(p_avg, beta)
 
-    shares = softmax_shares([player_price, pA, pB])
+    shares = softmax_shares([player_price, pA, pB], alpha)
     demands = shares * total_demand
 
     profits = [(p - UNIT_COST) * q - FIXED_COST
@@ -113,79 +108,119 @@ def simulate_round(player_price, last_player_price, beta):
     }
 
 
+# ============================================================
+# SESSION INITIALIZATION
+# ============================================================
+
 def init_session_state():
-    """Initialize all Streamlit session_state variables for a new game."""
     st.session_state.round = 1
     st.session_state.history = []
     st.session_state.game_over = False
 
-    # Randomly assign market type
+    # Assign market type + alpha
     market_type = random.choice(["service", "product"])
     st.session_state.market_type = market_type
-    st.session_state.beta = BETA_SERVICE if market_type == "service" else BETA_PRODUCT
 
-    st.session_state.last_player_price = START_PRICE_SUGGESTED
+    if market_type == "service":
+        st.session_state.beta = BETA_SERVICE
+        st.session_state.alpha = 0.05   # mild sensitivity
+    else:
+        st.session_state.beta = BETA_PRODUCT
+        st.session_state.alpha = 0.12   # stronger sensitivity
 
-    # Pause settings per round
+    # Initial last player price: behaves as if last human price was $50 for Round 1
+    st.session_state.last_player_price = 50.0
+
     st.session_state.round_start_time = time.time()
     st.session_state.round_wait_target = random.uniform(
         ROUND_TARGET_MIN, ROUND_TARGET_MAX
     )
 
+    # Instructor state
+    st.session_state.is_instructor = False
+
 
 def restart_game():
-    for key in list(st.session_state.keys()):
-        del st.session_state[key]
+    for k in list(st.session_state.keys()):
+        del st.session_state[k]
     st.rerun()
 
 
 # ============================================================
-# START APP
+# APP START
 # ============================================================
 
 if "round" not in st.session_state:
     init_session_state()
 
+# ---------------- INSTRUCTOR SIDEBAR -----------------
+with st.sidebar:
+    st.header("Instructor")
+    if not st.session_state.is_instructor:
+        code = st.text_input("Instructor code", type="password")
+        if code == INSTRUCTOR_CODE:
+            st.session_state.is_instructor = True
+            st.success("Instructor tools unlocked.")
+    else:
+        st.caption("Instructor tools are active.")
+        st.subheader("Session settings")
+        st.write({
+            "Market type": st.session_state.market_type,
+            "Elasticity (beta)": st.session_state.beta,
+            "Share sensitivity (alpha)": st.session_state.alpha,
+        })
+
+        st.subheader("Download data")
+        if st.session_state.history:
+            df_hist = pd.DataFrame(st.session_state.history)
+            csv = df_hist.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "Download current run (CSV)",
+                data=csv,
+                file_name="pricing_sim_run.csv",
+                mime="text/csv"
+            )
+        else:
+            st.write("No rounds played yet.")
+
+# ---------------- MAIN UI ---------------------------
+
 st.title("Pricing Simulation: Competition")
 
-# Market type banner
 if st.session_state.market_type == "service":
     st.info("You are operating in a **Service Market**. Demand is relatively insensitive to price.")
 else:
     st.info("You are operating in a **Product Market**. Demand responds strongly to price level.")
 
-# Intro + cost info
 st.write(
     """
 You are the pricing manager of a firm in a three-firm market.
 
 You have been **matched with two other firms**, each run by a different manager.
-Each round you choose a **price**, and after all firms set prices, the market opens and
-demand is allocated among the three firms.
+Each round you choose a **price**, and after all firms submit their prices,
+the market opens and demand is allocated.
 
-Your goal is to **maximize cumulative profit** over all rounds.
+Your goal is to **maximize cumulative profit**.
 
-### Cost Information (important for pricing)
+### Cost Information
 - **Variable cost:** $20 per unit  
-- **Fixed cost:** $3,600 per round (overhead)  
-- **Your profit each round** = (Price − $20) × (Units Sold) − $3,600
+- **Fixed cost:** $3,600 per round  
+- **Profit each round** = (Price − $20) × (Units Sold) − $3,600
 
 ### Key Points
-- Your only decision variable is **price**.
-- Competitor firms also set prices each round.
-- Market demand responds to both **relative prices** (which affects your share)
-  and the **overall price level** (which affects total category demand).
-- After each round, you will see your **market share, demand, profit, and cumulative profit**.
+- Your only choice is **price**.
+- Competitor firms also set their prices each round.
+- Market demand responds to both **relative prices** and the **overall price level**.
+- After each round, you will see your **share, demand, profit, and cumulative profit**.
 """
 )
 
 # ============================================================
-# GAME OVER
+# GAME OVER VIEW
 # ============================================================
 
 if st.session_state.game_over:
-
-    st.header("Game over – results")
+    st.header("Game Over – Results")
 
     if not st.session_state.history:
         st.info("No rounds were played.")
@@ -194,23 +229,23 @@ if st.session_state.game_over:
 
         st.subheader("Round-by-round results (your firm)")
 
-        # Format table for display
-        summary = df.copy()
-        summary["player_price"] = summary["player_price"].apply(lambda x: f"${x:,.2f}")
-        summary["player_share"] = summary["player_share"].apply(lambda x: f"{x*100:.1f}%")
-        summary["player_demand"] = summary["player_demand"].apply(lambda x: f"{int(x):,}")
-        summary["player_profit"] = summary["player_profit"].apply(lambda x: f"${x:,.0f}")
-        summary["cum_player_profit"] = summary["cum_player_profit"].apply(lambda x: f"${x:,.0f}")
-        summary["avg_price"] = summary["avg_price"].apply(lambda x: f"${x:,.2f}")
-        summary["total_demand"] = summary["total_demand"].apply(lambda x: f"{int(x):,}")
+        f = df.copy()
+        f["player_price"] = f["player_price"].apply(lambda x: f"${x:,.2f}")
+        f["player_share"] = f["player_share"].apply(lambda x: f"{x*100:.1f}%")
+        f["player_demand"] = f["player_demand"].apply(lambda x: f"{int(x):,}")
+        f["player_profit"] = f["player_profit"].apply(lambda x: f"${x:,.0f}")
+        f["cum_player_profit"] = f["cum_player_profit"].apply(lambda x: f"${x:,.0f}")
+        f["avg_price"] = f["avg_price"].apply(lambda x: f"${x:,.2f}")
+        f["total_demand"] = f["total_demand"].apply(lambda x: f"{int(x):,}")
 
-        display_cols = [
-            "round", "player_price", "player_share",
-            "player_demand", "player_profit",
-            "cum_player_profit", "avg_price", "total_demand"
-        ]
-
-        st.dataframe(summary[display_cols], use_container_width=True)
+        st.dataframe(
+            f[[
+                "round", "player_price", "player_share",
+                "player_demand", "player_profit",
+                "cum_player_profit", "avg_price", "total_demand"
+            ]],
+            use_container_width=True
+        )
 
         final_profit = df["player_profit"].sum()
         st.metric("Total cumulative profit", f"${final_profit:,.0f}")
@@ -224,24 +259,24 @@ if st.session_state.game_over:
         st.subheader("Your profit per round")
         st.bar_chart(df.set_index("round")[["player_profit"]])
 
-    if st.button("Restart game"):
+    if st.button("Restart"):
         restart_game()
 
 
 # ============================================================
-# ACTIVE ROUND
+# ACTIVE GAME VIEW
 # ============================================================
 
 else:
     r = st.session_state.round
     beta = st.session_state.beta
+    alpha = st.session_state.alpha
 
     st.header(f"Round {r} of {ROUNDS}")
 
-    # ----- Show last round table -----
+    # LAST ROUND RESULTS
     if st.session_state.history:
         last = st.session_state.history[-1]
-
         st.subheader("Last round results")
 
         firms = ["You", "Firm 1", "Firm 2"]
@@ -252,41 +287,35 @@ else:
         demands = [last["player_demand"], last["bot_a_demand"], last["bot_b_demand"]]
         profits = [last["player_profit"], last["bot_a_profit"], last["bot_b_profit"]]
 
+        def fmt_money(x): return f"${x:,.0f}"
         def fmt_price(x): return f"${x:,.2f}"
         def fmt_int(x): return f"{int(x):,}"
-        def fmt_money(x): return f"${x:,.0f}"
 
-        round_df = pd.DataFrame({
+        d = pd.DataFrame({
             "Firm": firms,
             "Price ($)": [fmt_price(p) for p in prices],
             "Share (%)": [f"{s:.1f}%" for s in shares],
             "Demand (units)": [fmt_int(d) for d in demands],
-            "Profit ($)": [fmt_money(p) for p in profits]
-        })
+            "Profit ($)": [fmt_money(p) for p in profits],
+        }).style.set_properties(**{"text-align": "left"})
 
-        styled = round_df.style.set_properties(**{
-            'text-align': 'left'
-        })
-
-        st.dataframe(styled, use_container_width=True)
+        st.dataframe(d, use_container_width=True)
 
         st.caption(
-            f"Total category demand: **{fmt_int(last['total_demand'])} units**, "
-            f"Average price: **${last['avg_price']:.2f}**"
+            f"Total demand: **{fmt_int(last['total_demand'])} units**, "
+            f"Avg price: **${last['avg_price']:.2f}**"
         )
 
         st.metric("Your cumulative profit", fmt_money(last["cum_player_profit"]))
 
     else:
-        st.write(
-            f"**Round 1:** You have not observed competitor prices yet. "
-            f"You might start with a price around **${START_PRICE_SUGGESTED:.0f}**."
-        )
+        st.write("**Round 1:** Set your first price. You have not yet observed competitors.")
 
-    # ----- Price input -----
+    # PRICE INPUT
     default_price = (
         st.session_state.history[-1]["player_price"]
-        if st.session_state.history else START_PRICE_SUGGESTED
+        if st.session_state.history
+        else MIN_PRICE   # default to min valid value to avoid Streamlit error
     )
 
     player_price = st.number_input(
@@ -295,41 +324,40 @@ else:
         max_value=float(MAX_PRICE),
         value=float(default_price),
         step=1.0,
-        format="%.2f",
+        format="%.2f"
     )
 
-    # ----- Submit -----
+    # SUBMIT PRICE
     if st.button("Submit price"):
-        # Hidden pause logic with message
+        # FAKE PAUSE
         elapsed = time.time() - st.session_state.round_start_time
         target = min(st.session_state.round_wait_target, ROUND_AUTO_MAX)
         wait_time = max(0, target - elapsed)
 
-        wait_placeholder = st.empty()
-        wait_placeholder.info("Waiting for the other firms to submit their prices...")
+        msg = st.empty()
+        msg.info("Waiting for the other firms to submit their prices...")
         time.sleep(wait_time)
-        wait_placeholder.empty()
+        msg.empty()
 
-        # Simulate
+        # SIMULATE
         last_p = st.session_state.last_player_price
-        round_result = simulate_round(player_price, last_p, beta)
+        result = simulate_round(player_price, last_p, beta, alpha)
 
-        prev_cum = st.session_state.history[-1]["cum_player_profit"] if st.session_state.history else 0
-        round_entry = {
+        prev = st.session_state.history[-1]["cum_player_profit"] if st.session_state.history else 0
+        entry = {
             "round": r,
-            **round_result,
-            "cum_player_profit": prev_cum + round_result["player_profit"]
+            **result,
+            "cum_player_profit": prev + result["player_profit"]
         }
 
-        st.session_state.history.append(round_entry)
+        st.session_state.history.append(entry)
         st.session_state.last_player_price = float(player_price)
 
-        # Prepare next round
+        # NEXT ROUND
         st.session_state.round += 1
         if st.session_state.round > ROUNDS:
             st.session_state.game_over = True
         else:
-            # Reset pause timing for next round
             st.session_state.round_start_time = time.time()
             st.session_state.round_wait_target = random.uniform(
                 ROUND_TARGET_MIN, ROUND_TARGET_MAX
