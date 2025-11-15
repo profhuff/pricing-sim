@@ -29,9 +29,12 @@ DEMAND_MIN_FACTOR = 0.3
 DEMAND_MAX_FACTOR = 1.2
 
 # Competitor behavior
-UNDERCUT_RATE = 0.05         # Bot A undercuts last player price by 5%
-PRICE_NOISE_RANGE = 0.015
-BOT_B_FIXED_PRICE = 68.0     # Bot B anchor price
+UNDERCUT_RATE = 0.05         # Firm 1 undercuts last player price by 5%
+PRICE_JITTER_DOLLARS = 1     # ±$1 jitter for Firm 1
+BOT_B_HIGH_ANCHOR = 80.0     # Firm 2 aims for high prices
+BOT_B_MARGIN_UP = 8.0        # Firm 2 tries to stay this much above player
+BOT_B_MAX_GAP = 25.0         # Max allowed gap vs cheapest competitor
+BOT_B_FIXED_BASE = 68.0      # Base anchor when player price is low
 
 # Hidden pause behavior
 ROUND_TARGET_MIN = 40.0
@@ -64,19 +67,36 @@ def compute_total_demand(p_avg, beta):
 
 
 def bot_prices(last_player_price):
-    # Firm 1 (undercutter)
-    base_A = max(last_player_price, UNIT_COST + 0.5)
-    noise_A = 1 + np.random.uniform(-PRICE_NOISE_RANGE, PRICE_NOISE_RANGE)
-    p_A = base_A * (1 - UNDERCUT_RATE) * noise_A
+    """
+    Compute competitor prices based on the player's last price.
 
-    # Firm 2 (fixed competitor)
-    noise_B = 1 + np.random.uniform(-PRICE_NOISE_RANGE, PRICE_NOISE_RANGE)
-    p_B = BOT_B_FIXED_PRICE * noise_B
+    Firm 1: undercutter with human-like jitter (integer prices).
+    Firm 2: high-price leader that adjusts when the gap is too large.
+    """
+    # -------- Firm 1 (aggressive undercutter) --------
+    base_A = max(last_player_price, UNIT_COST + 1)
+    target_A = base_A * (1 - UNDERCUT_RATE)
+    jitter = random.randint(-PRICE_JITTER_DOLLARS, PRICE_JITTER_DOLLARS)  # -1, 0, or +1
+    p_A = int(round(target_A + jitter))
 
-    return (
-        float(np.clip(p_A, MIN_PRICE, MAX_PRICE)),
-        float(np.clip(p_B, MIN_PRICE, MAX_PRICE)),
-    )
+    # Ensure within bounds
+    p_A = int(np.clip(p_A, MIN_PRICE, MAX_PRICE))
+
+    # -------- Firm 2 (high-price leader) --------
+    # Default high-price target
+    # If player is very low, anchor near BOT_B_FIXED_BASE; otherwise push above player and Firm 1
+    comp_min_last = min(last_player_price, p_A)
+    target_high = max(BOT_B_HIGH_ANCHOR, last_player_price + BOT_B_MARGIN_UP, BOT_B_FIXED_BASE)
+
+    # Constrain gap vs cheapest competitor so it "jumps" down when too far away
+    max_allowed = comp_min_last + BOT_B_MAX_GAP
+    if target_high > max_allowed:
+        target_high = max_allowed
+
+    p_B = int(round(target_high))
+    p_B = int(np.clip(p_B, MIN_PRICE, MAX_PRICE))
+
+    return p_A, p_B
 
 
 def simulate_round(player_price, last_player_price, beta, alpha):
@@ -131,6 +151,11 @@ def init_session_state():
     # Initial last player price: behaves as if last human price was $50 for Round 1
     st.session_state.last_player_price = 50.0
 
+    # Random firm labels for competitors (e.g., Firm K, Firm T)
+    letters = random.sample(list("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), 2)
+    st.session_state.firm1_label = letters[0]
+    st.session_state.firm2_label = letters[1]
+
     st.session_state.round_start_time = time.time()
     st.session_state.round_wait_target = random.uniform(
         ROUND_TARGET_MIN, ROUND_TARGET_MAX
@@ -153,6 +178,9 @@ def restart_game():
 if "round" not in st.session_state:
     init_session_state()
 
+firm1_label = st.session_state.firm1_label
+firm2_label = st.session_state.firm2_label
+
 # ---------------- INSTRUCTOR SIDEBAR -----------------
 with st.sidebar:
     st.header("Instructor")
@@ -168,6 +196,8 @@ with st.sidebar:
             "Market type": st.session_state.market_type,
             "Elasticity (beta)": st.session_state.beta,
             "Share sensitivity (alpha)": st.session_state.alpha,
+            "Firm 1 label": firm1_label,
+            "Firm 2 label": firm2_label,
         })
 
         st.subheader("Download data")
@@ -250,8 +280,14 @@ if st.session_state.game_over:
         final_profit = df["player_profit"].sum()
         st.metric("Total cumulative profit", f"${final_profit:,.0f}")
 
-        st.subheader("Price path (all firms)")
-        st.line_chart(df.set_index("round")[["player_price", "bot_a_price", "bot_b_price"]])
+        st.subheader("Price path (your firm and competitors)")
+        price_df = df.set_index("round")[["player_price", "bot_a_price", "bot_b_price"]].copy()
+        price_df.columns = [
+            "Your firm",
+            f"Firm {firm1_label}",
+            f"Firm {firm2_label}",
+        ]
+        st.line_chart(price_df)
 
         st.subheader("Your demand per round")
         st.bar_chart(df.set_index("round")[["player_demand"]])
@@ -279,7 +315,11 @@ else:
         last = st.session_state.history[-1]
         st.subheader("Last round results")
 
-        firms = ["You", "Firm 1", "Firm 2"]
+        firms = [
+            "You",
+            f"Firm {firm1_label}",
+            f"Firm {firm2_label}",
+        ]
         prices = [last["player_price"], last["bot_a_price"], last["bot_b_price"]]
         shares = [last["player_share"] * 100,
                   last["bot_a_share"] * 100,
@@ -315,7 +355,7 @@ else:
     default_price = (
         st.session_state.history[-1]["player_price"]
         if st.session_state.history
-        else MIN_PRICE   # default to min valid value to avoid Streamlit error
+        else MIN_PRICE   # default to min valid value
     )
 
     player_price = st.number_input(
