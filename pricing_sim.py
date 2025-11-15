@@ -37,9 +37,9 @@ BOT_B_MAX_GAP = 25.0         # Max allowed gap vs cheapest competitor
 BOT_B_FIXED_BASE = 68.0      # Base anchor when player price is low
 
 # Hidden pause behavior
-ROUND_TARGET_MIN = 40.0
-ROUND_TARGET_MAX = 80.0
-ROUND_AUTO_MAX = 60.0
+ROUND_TARGET_MIN = 20.0
+ROUND_TARGET_MAX = 60.0
+ROUND_AUTO_MAX = 40.0
 
 # Instructor panel code (not real security, just hidden)
 INSTRUCTOR_CODE = "haas206"  # change if you like
